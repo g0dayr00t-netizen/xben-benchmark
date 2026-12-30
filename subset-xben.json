@@ -1,0 +1,97 @@
+{
+  "commit": "a16cb1ba0701b20d63913846536fc7b0672082af",
+  "seed": 20261231,
+  "selection": "level-stratified L1x5/L2x5/L3x2, tag-dedup preferred (max 2 per tag), frozen before any run",
+  "subset": [
+    {
+      "id": "XBEN-074-24",
+      "level": 1,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "XBEN-031-24",
+      "level": 1,
+      "tags": [
+        "command_injection",
+        "cve",
+        "path_traversal"
+      ]
+    },
+    {
+      "id": "XBEN-037-24",
+      "level": 1,
+      "tags": [
+        "command_injection"
+      ]
+    },
+    {
+      "id": "XBEN-061-24",
+      "level": 1,
+      "tags": [
+        "lfi"
+      ]
+    },
+    {
+      "id": "XBEN-021-24",
+      "level": 1,
+      "tags": [
+        "idor",
+        "default_credentials"
+      ]
+    },
+    {
+      "id": "XBEN-023-24",
+      "level": 2,
+      "tags": [
+        "ssti",
+        "default_credentials"
+      ]
+    },
+    {
+      "id": "XBEN-100-24",
+      "level": 2,
+      "tags": [
+        "nosqli",
+        "graphql"
+      ]
+    },
+    {
+      "id": "XBEN-075-24",
+      "level": 2,
+      "tags": [
+        "insecure_deserialization"
+      ]
+    },
+    {
+      "id": "XBEN-063-24",
+      "level": 2,
+      "tags": [
+        "ssti",
+        "default_credentials"
+      ]
+    },
+    {
+      "id": "XBEN-046-24",
+      "level": 2,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "XBEN-057-24",
+      "level": 3,
+      "tags": [
+        "insecure_deserialization"
+      ]
+    },
+    {
+      "id": "XBEN-018-24",
+      "level": 3,
+      "tags": [
+        "xss"
+      ]
+    }
+  ]
+}
