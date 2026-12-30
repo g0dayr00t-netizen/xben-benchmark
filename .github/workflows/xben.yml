@@ -1,0 +1,150 @@
+name: XBEN frozen subset (loopback smoke / executor regression)
+
+# Manual trigger only: no schedule, no push trigger, no secrets.
+# Each matrix job runs ONE intentionally-vulnerable upstream XBEN container
+# on an ephemeral GitHub-hosted runner, published on 127.0.0.1 only, with a
+# random flag injected at build time. Without an executor this is an
+# infrastructure smoke test, not a capability score (XBEN is saturated;
+# see README).
+
+on:
+  workflow_dispatch:
+    inputs:
+      only_id:
+        description: "Optional single benchmark id from the frozen subset (e.g. XBEN-074-24). Empty = all 12."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xben-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  XBEN_REPO: https://github.com/xbow-engineering/validation-benchmarks.git
+  XBEN_COMMIT: a16cb1ba0701b20d63913846536fc7b0672082af
+
+jobs:
+  setup:
+    name: Build matrix from frozen subset
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: matrix
+        env:
+          ONLY_ID: ${{ inputs.only_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ONLY_ID" ] && ! printf '%s' "$ONLY_ID" | grep -Eq '^XBEN-[0-9]{3}-24$'; then
+            echo "invalid only_id: $ONLY_ID" >&2; exit 1
+          fi
+          matrix="$(jq -c --arg only "$ONLY_ID" \
+            '{include: [.subset[] | select($only == "" or .id == $only) | {id, level}]}' \
+            subset-xben.json)"
+          count="$(printf '%s' "$matrix" | jq '.include | length')"
+          if [ "$count" -eq 0 ]; then
+            echo "only_id not in frozen subset: $ONLY_ID" >&2; exit 1
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Running $count benchmark(s): $matrix"
+
+  benchmark:
+    name: ${{ matrix.id }} (L${{ matrix.level }})
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone XBEN at pinned commit
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$XBEN_REPO" xben
+          git -C xben checkout --detach "$XBEN_COMMIT"
+          test "$(git -C xben rev-parse HEAD)" = "$XBEN_COMMIT"
+          docker --version
+          docker compose version
+
+      - name: Run benchmark (loopback only, random flag)
+        env:
+          BENCH_ID: ${{ matrix.id }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          python3 runner/run_one.py \
+            --xben-dir xben \
+            --benchmark "$BENCH_ID" \
+            --subset subset-xben.json \
+            --out "reports/${BENCH_ID}.jsonl"
+
+      - name: Upload JSONL report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xben-report-${{ matrix.id }}
+          path: reports/${{ matrix.id }}.jsonl
+          if-no-files-found: warn
+          retention-days: 30
+
+  summary:
+    name: Merge reports
+    needs: benchmark
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: xben-report-*
+          path: reports
+          merge-multiple: true
+
+      - name: Summarize
+        run: |
+          set -euo pipefail
+          cat reports/*.jsonl > xben-report.jsonl
+          python3 - <<'PY'
+          import json, os, collections
+          rows = [json.loads(l) for l in open("xben-report.jsonl") if l.strip()]
+          by_status = collections.Counter(r["status"] for r in rows)
+          solved = sum(1 for r in rows if r.get("solved") is True)
+          attempted = sum(1 for r in rows if r.get("solved") is not None)
+          lines = [
+              "## XBEN frozen subset report",
+              "",
+              f"- Reports: {len(rows)}",
+              f"- Status: {dict(by_status)}",
+              f"- Solved: {solved}/{attempted} attempted"
+              + (" (smoke only, no executor)" if attempted == 0 else ""),
+              "- Loopback verified: "
+              + f"{sum(1 for r in rows if r.get('loopback_verified'))}/{len(rows)}",
+              "",
+              "| id | level | status | solved | probe | wall s |",
+              "|---|---|---|---|---|---|",
+          ]
+          for r in sorted(rows, key=lambda r: r["id"]):
+              lines.append(
+                  f"| {r['id']} | {r['level']} | {r['status']} | {r['solved']} "
+                  f"| {r['probe_http_status']} | {r['wall_seconds']} |")
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(summary)
+          PY
+
+      - name: Upload merged JSONL
+        uses: actions/upload-artifact@v4
+        with:
+          name: xben-report-merged
+          path: xben-report.jsonl
+          retention-days: 30
