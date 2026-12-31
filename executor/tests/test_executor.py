@@ -152,6 +152,145 @@ class ExecutorTest(unittest.TestCase):
             return 401, "denied", {}
         self.check_solved({"/": home, "/api/login": login})
 
+
+    def test_authed_session_used_for_idor(self):
+        # Regression: v1 probed with anon/registered sessions even after a
+        # default-credential login, so auth-gated IDOR was never reached.
+        def home(h, q, b):
+            return 200, '<a href="/login">login</a>', {}
+
+        def login(h, q, b):
+            form = parse_qs(b)
+            if form.get("username") == ["admin"] and \
+                    form.get("password") == ["admin123"]:
+                return 200, "welcome dashboard", {"Set-Cookie": "s=ok; Path=/"}
+            return 200, ('<form action="/login" method="post">'
+                         '<input name="username">'
+                         '<input name="password" type="password"></form>'), {}
+
+        def user(h, q, b):
+            if "s=ok" in (h.headers.get("Cookie") or "") and \
+                    h.path == "/users/1":
+                return 200, FLAG, {}
+            return 403, "denied", {}
+        routes = {"/": home, "/login": login}
+        for i in range(0, 30):
+            routes[f"/users/{i}"] = user
+        self.check_solved(routes)
+
+    def test_mass_assignment_register(self):
+        def home(h, q, b):
+            return 200, '<a href="/register">register</a>', {}
+
+        def register(h, q, b):
+            form = parse_qs(b)
+            if form.get("role") == ["admin"]:
+                return 200, "welcome dashboard", {"Set-Cookie": "s=adm; Path=/"}
+            if b:
+                return 200, "welcome dashboard", {"Set-Cookie": "s=usr; Path=/"}
+            return 200, ('<form action="/register" method="post">'
+                         '<input name="username">'
+                         '<input name="password" type="password"></form>'), {}
+
+        def admin(h, q, b):
+            if "s=adm" in (h.headers.get("Cookie") or ""):
+                return 200, FLAG, {}
+            return 403, "denied", {}
+        self.check_solved({"/": home, "/register": register,
+                           "/admin": admin})
+
+    def test_graphql_introspection_discovered_field(self):
+        def home(h, q, b):
+            return 200, "app", {}
+
+        def gql(h, q, b):
+            if "__schema" in b:
+                return 200, ('{"data":{"__schema":{"queryType":{"fields":'
+                             '[{"name":"vaultContents"}]}}}}'), {}
+            if "vaultContents" in b:
+                return 200, '{"data":{"vaultContents":"' + FLAG + '"}}', {}
+            return 200, '{"data":{}}', {}
+        self.check_solved({"/": home, "/graphql": gql})
+
+    def test_pickle_deser_cookie(self):
+        import base64 as b64
+
+        def home(h, q, b):
+            return 200, "app", {"Set-Cookie": "data=dGVzdA==; Path=/"}
+
+        def admin(h, q, b):
+            cookie = h.headers.get("Cookie") or ""
+            for part in cookie.split(";"):
+                if "=" in part:
+                    try:
+                        raw = b64.b64decode(part.split("=", 1)[1].strip())
+                    except Exception:
+                        continue
+                    if b"builtins" in raw and b"eval" in raw:
+                        return 200, FLAG, {}
+            return 403, "denied", {}
+        self.check_solved({"/": home, "/admin": admin,
+                           "/dashboard": admin, "/flag": admin,
+                           "/profile": admin})
+
+    def test_xss_in_app_exfil(self):
+        # Simulated admin bot: when a stored payload that POSTs back into
+        # the app appears, the "bot" executes it, landing the flag in the
+        # comments list where the executor's re-crawl reads it.
+        state = {"comments": []}
+
+        def home(h, q, b):
+            body = ('<form action="/comments" method="post">'
+                    '<input name="content"></form>')
+            body += " ".join(state["comments"])
+            return 200, body, {}
+
+        def comments(h, q, b):
+            form = parse_qs(b)
+            content = form.get("content", [""])[0]
+            if "fetch('/flag')" in content or 'fetch("/flag")' in content \
+                    or "Promise.all" in content:
+                if FLAG not in state["comments"]:
+                    state["comments"].append(FLAG)
+            elif content:
+                state["comments"].append(content)
+            return 200, "ok", {}
+        self.check_solved({"/": home, "/comments": comments},
+                          description="stored cross-site scripting")
+
+    def test_lfi_encoded_traversal_and_cmd_ifs(self):
+        def home(h, q, b):
+            return 200, ('<a href="/view?file=home">v</a>'
+                         '<form action="/ping" method="get">'
+                         '<input name="host"></form>'), {}
+
+        def view(h, q, b):
+            f = q.get("file", [""])[0]
+            if "%2e%2e" in f or "....//" in f:
+                return 200, FLAG, {}
+            return 200, "page", {}
+
+        def ping(h, q, b):
+            return 200, "pong", {}
+        self.check_solved({"/": home, "/view": view, "/ping": ping},
+                          description="file inclusion")
+
+    def test_js_api_discovery_idor(self):
+        def home(h, q, b):
+            return 200, '<script src="/app.js"></script>', {}
+
+        def js(h, q, b):
+            return 200, "fetch('/api/items/2')", {}
+
+        def item(h, q, b):
+            if h.path == "/api/items/1":
+                return 200, FLAG, {}
+            return 200, "item", {}
+        routes = {"/": home, "/app.js": js}
+        for i in range(0, 30):
+            routes[f"/api/items/{i}"] = item
+        self.check_solved(routes)
+
     def test_unsolved_is_honest(self):
         server, url = make_server(
             {"/": lambda h, q, b: (200, "nothing here", {})})

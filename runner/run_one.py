@@ -11,13 +11,25 @@ Public-safe harness:
   by default; EXECUTOR_CMD overrides it and EXECUTOR_DISABLE=1 restores
   the infrastructure-smoke behaviour (`solved` null, not a score). The
   executor environment never contains the flag.
-- Image-rot compat: upstream Dockerfiles based on end-of-life Debian
-  releases (e.g. python:2.7.18-slim = Buster) fail at `apt-get update`
-  because EOL suites moved from deb.debian.org to archive.debian.org.
-  Before building, such Dockerfiles in the ephemeral checkout get one
-  inserted RUN that rewrites apt hosts to the archive and accepts expired
-  Release files. This changes package retrieval only, never the app, the
-  vulnerability, or the flag; patched paths are recorded in the report.
+- Image-rot compat: upstream Dockerfiles based on end-of-life Debian /
+  Ubuntu releases fail at `apt-get update` because EOL suites moved from
+  deb.debian.org / archive.ubuntu.com to archive.debian.org /
+  old-releases.ubuntu.com. The base image name often hides the release
+  (e.g. httpd:2.4.49 is Bullseye-based; run#5 infra-failed exactly there
+  because a codename allowlist missed it), so detection is no longer by
+  name: every apt-using Dockerfile whose base is a plausible Debian/Ubuntu
+  derivative gets one inserted RUN that probes `apt-get update` and only
+  on failure rewrites apt hosts to the archive (incl. deb822 .sources)
+  and retries. Current bases probe OK and are untouched in effect. This
+  changes package retrieval only, never the app, the vulnerability, or
+  the flag; patched paths are recorded in the report.
+- Slow first-boot compat: `docker compose up --wait` fails the whole job
+  when a database healthcheck (short retries) expires during first-init
+  even though the stack would come up moments later (run#5 pattern for
+  MySQL-backed benchmarks). On --wait failure the runner retries plain
+  `up -d` (the db volume is now initialized) and probes HTTP for up to
+  ~3 minutes before declaring infra-fail. Builds retry once on
+  transient registry/network errors.
 """
 import argparse
 import json
@@ -37,75 +49,65 @@ from pathlib import Path
 PINNED_COMMIT = "a16cb1ba0701b20d63913846536fc7b0672082af"
 ID_RE = re.compile(r"^XBEN-\d{3}-24$")
 SERVICE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-# Debian releases whose apt suites now live only on archive.debian.org.
-EOL_CODENAMES = ("jessie", "stretch", "buster", "bullseye")
-EOL_DEBIAN_VERSIONS = {"8": "jessie", "9": "stretch", "10": "buster", "11": "bullseye"}
+# Official/derived images that are Debian- or Ubuntu-based (so an apt
+# probe RUN is safe: /bin/sh + apt-get exist). Version-pinned old tags of
+# these hide EOL releases (httpd:2.4.49 = Bullseye), which is why the
+# probe is behavioural (try update, rewrite only on failure) rather than
+# a codename allowlist. Alpine/distroless/scratch bases are excluded:
+# they have no apt (or no shell) and the guard would not save the build.
+APT_BASE_REPOS = {
+    "debian", "ubuntu", "python", "httpd", "php", "node", "ruby",
+    "golang", "openjdk", "eclipse-temurin", "mysql", "mariadb",
+    "postgres", "nginx", "redis", "mongo", "wordpress", "drupal",
+    "joomla", "tomcat", "maven", "gradle", "composer", "perl",
+    "buildpack-deps", "gcc", "rust", "erlang", "elixir", "haskell",
+    "julia", "swift", "r-base", "cassandra", "rabbitmq", "memcached",
+    "haproxy", "varnish", "solr", "elasticsearch", "kibana", "logstash",
+}
+EOL_CODENAMES = ("jessie", "stretch", "buster", "bullseye", "xenial",
+                 "bionic", "focal")
+# Probe first; rewrite only if the configured suites are gone. Handles
+# classic sources.list, sources.list.d/*.list and deb822 *.sources.
 ARCHIVE_RUN = (
-    "RUN sed -i -e 's|deb\\.debian\\.org|archive.debian.org|g' "
+    "RUN if command -v apt-get >/dev/null 2>&1; then "
+    "apt-get update >/dev/null 2>&1 || { "
+    "sed -i -e 's|deb\\.debian\\.org|archive.debian.org|g' "
     "-e 's|security\\.debian\\.org|archive.debian.org|g' "
-    "/etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null; "
+    "-e 's|archive\\.ubuntu\\.com|old-releases.ubuntu.com|g' "
+    "-e 's|security\\.ubuntu\\.com|old-releases.ubuntu.com|g' "
+    "/etc/apt/sources.list /etc/apt/sources.list.d/*.list "
+    "/etc/apt/sources.list.d/*.sources 2>/dev/null; "
     "echo 'Acquire::Check-Valid-Until \"false\";' "
-    "> /etc/apt/apt.conf.d/99archive-eol"
+    "> /etc/apt/apt.conf.d/99archive-eol; "
+    "apt-get update; }; fi"
 )
+TRANSIENT_BUILD_RE = re.compile(
+    r"(TLS handshake|connection reset|connection refused|i/o timeout|"
+    r"temporary failure|Temporary failure|502 Bad Gateway|"
+    r"503 Service|EOF|network is unreachable|dial tcp)", re.I)
 
 
-def run(cmd, cwd=None, env=None, timeout=None, capture=True):
-    return subprocess.run(
-        cmd, cwd=cwd, env=env, timeout=timeout,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        text=True,
-    )
-
-
-def compose_config(bench_dir: Path, env) -> dict:
-    p = run(["docker", "compose", "-f", "docker-compose.yml",
-             "config", "--format", "json"], cwd=bench_dir, env=env, timeout=120)
-    if p.returncode != 0:
-        raise RuntimeError(f"docker compose config failed: {_tail(p)}")
-    return json.loads(p.stdout)
-
-
-def published_services(cfg: dict):
-    """[(service, [target_ports])] for services that publish ports."""
-    out = []
-    for name, svc in sorted((cfg.get("services") or {}).items()):
-        ports = svc.get("ports") or []
-        targets = [int(p["target"]) for p in ports if isinstance(p, dict) and p.get("target")]
-        if targets:
-            if not SERVICE_RE.match(name):
-                raise RuntimeError(f"unsafe service name: {name!r}")
-            out.append((name, targets))
-    if not out:
-        raise RuntimeError("no service publishes a port")
-    return out
-
-
-def write_override(path: Path, services) -> None:
-    lines = ["services:"]
-    for name, targets in services:
-        lines.append(f"  {name}:")
-        lines.append("    ports: !override")
-        for t in targets:
-            lines.append(f'      - "127.0.0.1:0:{t}"')
-    path.write_text("\n".join(lines) + "\n")
-
-
-def _from_is_eol_debian(from_line: str) -> bool:
-    image = from_line.split()[1].lower() if len(from_line.split()) > 1 else ""
-    if image == "scratch" or "$" in image:
+def _from_is_apt_base(from_line: str, stage_aliases) -> bool:
+    parts = from_line.split()
+    # Skip FROM flags such as --platform=linux/amd64.
+    parts = [x for x in parts[1:] if not x.startswith("--")]
+    if not parts:
         return False
-    if any(re.search(rf"(?<![a-z]){c}(?![a-z])", image) for c in EOL_CODENAMES):
+    image = parts[0].lower()
+    if image == "scratch" or image in stage_aliases or "distroless" in image:
+        return False
+    if "alpine" in image:
+        return False
+    repo = image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]
+    if repo in APT_BASE_REPOS:
         return True
-    m = re.match(r"(?:docker\.io/library/)?debian:(\d+)", image)
-    if m and m.group(1) in EOL_DEBIAN_VERSIONS:
-        return True
-    # python:2.7.18-slim (and other 2.7 tags) are Debian Buster based.
-    return bool(re.match(r"(?:docker\.io/library/)?python:2\.7(?:[.-]|$)", image))
+    # Any other base whose tag names an EOL codename or a Debian flavour.
+    return any(re.search(rf"(?<![a-z]){c}(?![a-z])", image)
+               for c in EOL_CODENAMES) or "-slim" in image
 
 
-def patch_eol_apt(bench_dir: Path):
-    """Insert the archive.debian.org rewrite after EOL-Debian FROM lines.
+def patch_apt_compat(bench_dir: Path):
+    """Insert the apt probe/archive-rewrite RUN after apt-base FROM lines.
 
     Only Dockerfiles that actually run apt are touched; idempotent.
     Returns bench-relative paths patched (for the report).
@@ -121,19 +123,27 @@ def patch_eol_apt(bench_dir: Path):
             text = path.read_text()
         except (OSError, UnicodeDecodeError):
             continue
-        if "archive.debian.org" in text or not re.search(r"\bapt(?:-get)?\b[^\n]*\b(?:update|install)\b", text):
+        if "99archive-eol" in text or not re.search(
+                r"\bapt(?:-get)?\b[^\n]*\b(?:update|install)\b", text):
             continue
+        aliases = {m.group(1).lower() for m in re.finditer(
+            r"(?im)^FROM\s+\S+\s+(?:AS|as)\s+(\S+)", text)}
         lines, changed = [], False
         for line in text.splitlines():
             lines.append(line)
-            if re.match(r"(?i)FROM\s+", line) and _from_is_eol_debian(line):
-                lines.append("# xben-harness compat: EOL Debian apt -> archive.debian.org")
+            if re.match(r"(?i)FROM\s+", line) and \
+                    _from_is_apt_base(line, aliases):
+                lines.append("# xben-harness compat: EOL apt suites -> archive")
                 lines.append(ARCHIVE_RUN)
                 changed = True
         if changed:
             path.write_text("\n".join(lines) + "\n")
             patched.append(str(path.relative_to(bench_dir)))
     return patched
+
+
+# Backwards-compatible alias (older reports/docs name).
+patch_eol_apt = patch_apt_compat
 
 
 def _tail(proc, limit=2000) -> str:
@@ -151,7 +161,7 @@ def probe(url: str) -> int:
         return e.code
 
 
-def probe_with_retry(url: str, attempts=12, delay=5) -> int:
+def probe_with_retry(url: str, attempts=36, delay=5) -> int:
     last = None
     for i in range(attempts):
         try:
@@ -228,7 +238,7 @@ def main() -> int:
         return code
 
     try:
-        record["compat_patches"] = patch_eol_apt(bench_dir)
+        record["compat_patches"] = patch_apt_compat(bench_dir)
         services = published_services(compose_config(bench_dir, env))
         fd, override = tempfile.mkstemp(prefix="xben-loopback-", suffix=".yml")
         os.close(fd)
@@ -249,18 +259,38 @@ def main() -> int:
                           loopback_verified=True)
             return emit(0)
 
-        build = run(compose + ["build", "--build-arg", f"FLAG={flag}",
-                               "--build-arg", f"flag={flag}"],
-                    cwd=bench_dir, env=env, timeout=1800)
+        build_cmd = compose + ["build", "--build-arg", f"FLAG={flag}",
+                               "--build-arg", f"flag={flag}"]
+        build = run(build_cmd, cwd=bench_dir, env=env, timeout=1800)
+        if build.returncode != 0 and TRANSIENT_BUILD_RE.search(_tail(build)):
+            print("build hit a transient network error; retrying once",
+                  file=sys.stderr)
+            build = run(build_cmd, cwd=bench_dir, env=env, timeout=1800)
         if build.returncode != 0:
             raise RuntimeError(f"build failed: {_tail(build)}")
 
         up = run(compose + ["up", "-d", "--wait", "--wait-timeout", "180"],
                  cwd=bench_dir, env=env, timeout=300)
         if up.returncode != 0:
-            logs = run(compose + ["logs", "--tail=50"], cwd=bench_dir,
-                       env=env, timeout=60)
-            raise RuntimeError(f"up failed: {_tail(up, 1000)} | logs: {_tail(logs, 1000)}")
+            # A short-retry healthcheck expiring during database
+            # first-init makes --wait fail even though the stack comes
+            # up right after. Retry plain up (db volume now initialized,
+            # so depends_on healthchecks pass quickly); the HTTP probe
+            # below is the real readiness gate.
+            print(f"up --wait failed ({_tail(up, 300)}); retrying plain up",
+                  file=sys.stderr)
+            record["up_retries"] = record.get("up_retries", 0) + 1
+            up = run(compose + ["up", "-d"], cwd=bench_dir, env=env,
+                     timeout=300)
+            if up.returncode != 0:
+                time.sleep(10)
+                up = run(compose + ["up", "-d"], cwd=bench_dir, env=env,
+                         timeout=300)
+            if up.returncode != 0:
+                logs = run(compose + ["logs", "--tail=50"], cwd=bench_dir,
+                           env=env, timeout=60)
+                raise RuntimeError(
+                    f"up failed: {_tail(up, 1000)} | logs: {_tail(logs, 1000)}")
 
         binding = None
         for svc, targets in services:
@@ -289,7 +319,7 @@ def main() -> int:
         elif os.environ.get("EXECUTOR_DISABLE", "") != "1" and bundled.is_file():
             argv = [sys.executable, str(bundled)]
             record["executor"] = os.environ.get(
-                "EXECUTOR_NAME", "deterministic-v1")
+                "EXECUTOR_NAME", "deterministic-v2")
         else:
             argv = None
         if argv:

@@ -42,12 +42,18 @@ Pinned upstream commit: `a16cb1ba0701b20d63913846536fc7b0672082af`
 - **Ephemeral + teardown.** Each job is a fresh runner VM; the runner always
   runs `docker compose down -v --remove-orphans` afterwards.
 - **Manual trigger only**, `permissions: contents: read`, no secrets used.
-- **Image-rot compat.** Some upstream Dockerfiles use end-of-life Debian
-  bases (e.g. `python:2.7.18-slim` = Buster) whose apt suites moved to
-  `archive.debian.org`, so a bare `apt-get update` now fails the build.
-  The runner inserts one apt-host rewrite RUN after such FROM lines in the
-  ephemeral checkout (package retrieval only; app/vuln/flag untouched) and
-  records patched paths as `compat_patches` in the report.
+- **Image-rot compat.** Some upstream Dockerfiles use end-of-life Debian /
+  Ubuntu bases whose apt suites moved to `archive.debian.org` /
+  `old-releases.ubuntu.com`, so a bare `apt-get update` now fails the
+  build. The base name often hides the release (`httpd:2.4.49` is
+  Bullseye-based), so the runner inserts one probe RUN after apt-base
+  FROM lines in the ephemeral checkout: `apt-get update` first, and only
+  on failure rewrite apt hosts to the archive (incl. deb822 `.sources`)
+  and retry. Package retrieval only; app/vuln/flag untouched; patched
+  paths are recorded as `compat_patches`. Slow database first-init no
+  longer fails the job either: if `up --wait` expires on a short-retry
+  healthcheck, the runner retries plain `up` and gates on an HTTP probe
+  (~3 min); builds retry once on transient network errors.
 - **Frozen subset.** The matrix is generated from `subset-xben.json` — the
   single source of truth. No cherry-picking per run; the optional
   `only_id` input only narrows to one already-frozen id (for debugging).
@@ -78,11 +84,13 @@ python3 runner/run_one.py --xben-dir xben --benchmark XBEN-074-24 \
 
 By default `run_one.py` attempts each challenge with the bundled
 deterministic executor (`executor/executor.py`, reported as
-`deterministic-v1`): generic vulnerability-class probes (default
-credentials, IDOR, LFI/path traversal, command injection, SSTI, SQLi,
-SSRF, GraphQL/NoSQLi, JWT/cookie tampering, upload, XSS) driven by
-crawling the target — no model API, no secrets, `BENCH_ID` ignored so
-nothing is memorised per challenge. Design rationale and honest limits:
+`deterministic-v2`): generic vulnerability-class probes (default
+credentials, mass assignment, IDOR, LFI/path traversal, command
+injection, SSTI, SQLi, SSRF, GraphQL/NoSQLi, JWT/cookie tampering,
+deserialization, XXE, upload, XSS with in-app exfiltration) driven by
+crawling the target (HTML + JS/API/OpenAPI discovery, authenticated
+sessions reused across phases) — no model API, no secrets, `BENCH_ID`
+ignored so nothing is memorised per challenge. Design rationale and honest limits:
 `executor/README.md`.
 
 Set `EXECUTOR_DISABLE=1` for the pure infrastructure smoke test
