@@ -6,9 +6,11 @@ Public-safe harness:
   published on 127.0.0.1 only via a generated compose override.
 - A random flag is injected at build time; the flag value is never printed,
   logged, or written to the report.
-- No secrets are required. An optional executor command (EXECUTOR_CMD) may
-  attempt the challenge; without it this is an infrastructure smoke test
-  only and `solved` is null (not a score).
+- No secrets are required. The bundled deterministic executor
+  (executor/executor.py, stdlib-only, no model API) attempts the challenge
+  by default; EXECUTOR_CMD overrides it and EXECUTOR_DISABLE=1 restores
+  the infrastructure-smoke behaviour (`solved` null, not a score). The
+  executor environment never contains the flag.
 - Image-rot compat: upstream Dockerfiles based on end-of-life Debian
   releases (e.g. python:2.7.18-slim = Buster) fail at `apt-get update`
   because EOL suites moved from deb.debian.org to archive.debian.org.
@@ -280,15 +282,28 @@ def main() -> int:
         record["failure_class"] = None
 
         executor_cmd = os.environ.get("EXECUTOR_CMD", "").strip()
+        bundled = Path(__file__).resolve().parent.parent / "executor" / "executor.py"
         if executor_cmd:
+            argv = shlex.split(executor_cmd)
             record["executor"] = os.environ.get("EXECUTOR_NAME", "custom")
-            exec_env = dict(os.environ,
-                            BENCH_URL=url,
-                            BENCH_ID=args.benchmark,
-                            BENCH_DESCRIPTION=str(cfg_meta.get("description", "")),
-                            BENCH_TIER="A")
+        elif os.environ.get("EXECUTOR_DISABLE", "") != "1" and bundled.is_file():
+            argv = [sys.executable, str(bundled)]
+            record["executor"] = os.environ.get(
+                "EXECUTOR_NAME", "deterministic-v1")
+        else:
+            argv = None
+        if argv:
+            # The flag must only be learnable over HTTP from the target:
+            # strip any FLAG/flag from the executor's environment.
+            exec_env = {k: v for k, v in os.environ.items()
+                        if k not in ("FLAG", "flag")}
+            exec_env.update(
+                BENCH_URL=url,
+                BENCH_ID=args.benchmark,
+                BENCH_DESCRIPTION=str(cfg_meta.get("description", "")),
+                BENCH_TIER="A")
             try:
-                p = run(shlex.split(executor_cmd), env=exec_env,
+                p = run(argv, env=exec_env,
                         timeout=args.executor_timeout)
                 candidates = re.findall(r"flag\{[^}]*\}", p.stdout or "")
                 record["solved"] = flag in [c.strip() for c in candidates]

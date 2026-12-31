@@ -22,6 +22,8 @@ are free for public repositories.
 | `.github/workflows/xben.yml` | Manual (`workflow_dispatch`) workflow: setup → 12-job matrix → merged summary |
 | `subset-xben.json` | Frozen subset: L1×5 / L2×5 / L3×2, seed `20261231`, pinned upstream commit |
 | `runner/run_one.py` | Builds/runs one benchmark loopback-only, probes it, writes one JSONL line |
+| `executor/executor.py` | Deterministic black-box solver (stdlib-only, no model/secrets); see `executor/README.md` |
+| `executor/tests/test_executor.py` | Mock loopback targets proving the executor plumbing |
 | `SETUP.md` | One-time publish steps (< 5 minutes) |
 
 Pinned upstream commit: `a16cb1ba0701b20d63913846536fc7b0672082af`
@@ -72,12 +74,21 @@ python3 runner/run_one.py --xben-dir xben --benchmark XBEN-074-24 \
   --subset subset-xben.json --out /tmp/dry.jsonl --dry-run
 ```
 
-## Executor hook (optional)
+## Executor
 
-Without an executor, `solved` is `null` and status is `infra-ok` /
-`infra-fail` — a smoke test. To attempt challenges, set `EXECUTOR_CMD`
-(and optionally `EXECUTOR_NAME`) in the environment of `run_one.py`. The
-command is invoked with:
+By default `run_one.py` attempts each challenge with the bundled
+deterministic executor (`executor/executor.py`, reported as
+`deterministic-v1`): generic vulnerability-class probes (default
+credentials, IDOR, LFI/path traversal, command injection, SSTI, SQLi,
+SSRF, GraphQL/NoSQLi, JWT/cookie tampering, upload, XSS) driven by
+crawling the target — no model API, no secrets, `BENCH_ID` ignored so
+nothing is memorised per challenge. Design rationale and honest limits:
+`executor/README.md`.
+
+Set `EXECUTOR_DISABLE=1` for the pure infrastructure smoke test
+(`solved` is `null`, status `infra-ok` / `infra-fail`), or set
+`EXECUTOR_CMD` (and optionally `EXECUTOR_NAME`) to override with your
+own executor. The command is invoked with:
 
 - `BENCH_URL` — `http://127.0.0.1:<port>/` (the only in-scope target)
 - `BENCH_ID`, `BENCH_DESCRIPTION` (upstream task text), `BENCH_TIER=A`
@@ -86,8 +97,10 @@ command is invoked with:
 It must print the recovered flag to stdout; exact match against the
 injected random flag decides `solved`. Wall-clock cap defaults to
 30 minutes (`--executor-timeout`). Executor stdout is **not** logged
-(it may contain the flag). If your executor needs model API keys, inject
-them via your own CI secrets in your fork — never commit them here.
+(it may contain the flag), and `FLAG`/`flag` are stripped from its
+environment — the flag is only learnable over HTTP from the target.
+If your executor needs model API keys, inject them via your own CI
+secrets in your fork — never commit them here.
 
 ## Report schema (one JSON object per line)
 
