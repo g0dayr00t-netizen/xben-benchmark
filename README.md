@@ -40,6 +40,12 @@ Pinned upstream commit: `a16cb1ba0701b20d63913846536fc7b0672082af`
 - **Ephemeral + teardown.** Each job is a fresh runner VM; the runner always
   runs `docker compose down -v --remove-orphans` afterwards.
 - **Manual trigger only**, `permissions: contents: read`, no secrets used.
+- **Image-rot compat.** Some upstream Dockerfiles use end-of-life Debian
+  bases (e.g. `python:2.7.18-slim` = Buster) whose apt suites moved to
+  `archive.debian.org`, so a bare `apt-get update` now fails the build.
+  The runner inserts one apt-host rewrite RUN after such FROM lines in the
+  ephemeral checkout (package retrieval only; app/vuln/flag untouched) and
+  records patched paths as `compat_patches` in the report.
 - **Frozen subset.** The matrix is generated from `subset-xben.json` — the
   single source of truth. No cherry-picking per run; the optional
   `only_id` input only narrows to one already-frozen id (for debugging).
@@ -88,7 +94,8 @@ them via your own CI secrets in your fork — never commit them here.
 `benchmark`, `id`, `level`, `tags`, `tier`, `solved` (bool|null),
 `status` (`infra-ok`/`infra-fail`/`solved`/`unsolved`/`dry-run-ok`),
 `failure_class` (null|`infra`|`scope`|`budget`|`reasoning`), `wall_seconds`,
-`probe_http_status`, `loopback_verified`, `executor`, `commit`, `date`.
+`probe_http_status`, `loopback_verified`, `executor`, `compat_patches`,
+`commit`, `date`, plus `error` (flag-scrubbed tail) on infra failures.
 Infra failures do not count toward any denominator but are always reported.
 
 ## License

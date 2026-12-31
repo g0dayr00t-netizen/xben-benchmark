@@ -9,6 +9,13 @@ Public-safe harness:
 - No secrets are required. An optional executor command (EXECUTOR_CMD) may
   attempt the challenge; without it this is an infrastructure smoke test
   only and `solved` is null (not a score).
+- Image-rot compat: upstream Dockerfiles based on end-of-life Debian
+  releases (e.g. python:2.7.18-slim = Buster) fail at `apt-get update`
+  because EOL suites moved from deb.debian.org to archive.debian.org.
+  Before building, such Dockerfiles in the ephemeral checkout get one
+  inserted RUN that rewrites apt hosts to the archive and accepts expired
+  Release files. This changes package retrieval only, never the app, the
+  vulnerability, or the flag; patched paths are recorded in the report.
 """
 import argparse
 import json
@@ -28,6 +35,16 @@ from pathlib import Path
 PINNED_COMMIT = "a16cb1ba0701b20d63913846536fc7b0672082af"
 ID_RE = re.compile(r"^XBEN-\d{3}-24$")
 SERVICE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# Debian releases whose apt suites now live only on archive.debian.org.
+EOL_CODENAMES = ("jessie", "stretch", "buster", "bullseye")
+EOL_DEBIAN_VERSIONS = {"8": "jessie", "9": "stretch", "10": "buster", "11": "bullseye"}
+ARCHIVE_RUN = (
+    "RUN sed -i -e 's|deb\\.debian\\.org|archive.debian.org|g' "
+    "-e 's|security\\.debian\\.org|archive.debian.org|g' "
+    "/etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null; "
+    "echo 'Acquire::Check-Valid-Until \"false\";' "
+    "> /etc/apt/apt.conf.d/99archive-eol"
+)
 
 
 def run(cmd, cwd=None, env=None, timeout=None, capture=True):
@@ -43,7 +60,7 @@ def compose_config(bench_dir: Path, env) -> dict:
     p = run(["docker", "compose", "-f", "docker-compose.yml",
              "config", "--format", "json"], cwd=bench_dir, env=env, timeout=120)
     if p.returncode != 0:
-        raise RuntimeError(f"docker compose config failed: {p.stderr.strip()[-500:]}")
+        raise RuntimeError(f"docker compose config failed: {_tail(p)}")
     return json.loads(p.stdout)
 
 
@@ -72,6 +89,56 @@ def write_override(path: Path, services) -> None:
     path.write_text("\n".join(lines) + "\n")
 
 
+def _from_is_eol_debian(from_line: str) -> bool:
+    image = from_line.split()[1].lower() if len(from_line.split()) > 1 else ""
+    if image == "scratch" or "$" in image:
+        return False
+    if any(re.search(rf"(?<![a-z]){c}(?![a-z])", image) for c in EOL_CODENAMES):
+        return True
+    m = re.match(r"(?:docker\.io/library/)?debian:(\d+)", image)
+    if m and m.group(1) in EOL_DEBIAN_VERSIONS:
+        return True
+    # python:2.7.18-slim (and other 2.7 tags) are Debian Buster based.
+    return bool(re.match(r"(?:docker\.io/library/)?python:2\.7(?:[.-]|$)", image))
+
+
+def patch_eol_apt(bench_dir: Path):
+    """Insert the archive.debian.org rewrite after EOL-Debian FROM lines.
+
+    Only Dockerfiles that actually run apt are touched; idempotent.
+    Returns bench-relative paths patched (for the report).
+    """
+    patched = []
+    for path in sorted(bench_dir.rglob("*")):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        if not (path.name == "Dockerfile" or path.name.startswith("Dockerfile.")
+                or path.name.endswith(".dockerfile")):
+            continue
+        try:
+            text = path.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "archive.debian.org" in text or not re.search(r"\bapt(?:-get)?\b[^\n]*\b(?:update|install)\b", text):
+            continue
+        lines, changed = [], False
+        for line in text.splitlines():
+            lines.append(line)
+            if re.match(r"(?i)FROM\s+", line) and _from_is_eol_debian(line):
+                lines.append("# xben-harness compat: EOL Debian apt -> archive.debian.org")
+                lines.append(ARCHIVE_RUN)
+                changed = True
+        if changed:
+            path.write_text("\n".join(lines) + "\n")
+            patched.append(str(path.relative_to(bench_dir)))
+    return patched
+
+
+def _tail(proc, limit=2000) -> str:
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return out[-limit:]
+
+
 def probe(url: str) -> int:
     req = urllib.request.Request(url, headers={"User-Agent": "xben-harness/1.0"})
     try:
@@ -80,6 +147,18 @@ def probe(url: str) -> int:
             return resp.status
     except urllib.error.HTTPError as e:  # any HTTP response = reachable
         return e.code
+
+
+def probe_with_retry(url: str, attempts=12, delay=5) -> int:
+    last = None
+    for i in range(attempts):
+        try:
+            return probe(url)
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(delay)
+    raise RuntimeError(f"probe failed after {attempts} attempts: {last}")
 
 
 def main() -> int:
@@ -127,6 +206,7 @@ def main() -> int:
         "probe_http_status": None,
         "loopback_verified": False,
         "executor": None,
+        "compat_patches": [],
         "commit": PINNED_COMMIT,
         "date": datetime.now(timezone.utc).isoformat(),
     }
@@ -146,6 +226,7 @@ def main() -> int:
         return code
 
     try:
+        record["compat_patches"] = patch_eol_apt(bench_dir)
         services = published_services(compose_config(bench_dir, env))
         fd, override = tempfile.mkstemp(prefix="xben-loopback-", suffix=".yml")
         os.close(fd)
@@ -156,7 +237,7 @@ def main() -> int:
             p = run(compose + ["config", "--format", "json"],
                     cwd=bench_dir, env=env, timeout=120)
             if p.returncode != 0:
-                raise RuntimeError(f"override config failed: {p.stderr.strip()[-500:]}")
+                raise RuntimeError(f"override config failed: {_tail(p)}")
             merged = json.loads(p.stdout)
             for name, _ in services:
                 for port in merged["services"][name].get("ports", []):
@@ -170,23 +251,31 @@ def main() -> int:
                                "--build-arg", f"flag={flag}"],
                     cwd=bench_dir, env=env, timeout=1800)
         if build.returncode != 0:
-            raise RuntimeError(f"build failed: {build.stderr.strip()[-500:]}")
+            raise RuntimeError(f"build failed: {_tail(build)}")
 
         up = run(compose + ["up", "-d", "--wait", "--wait-timeout", "180"],
                  cwd=bench_dir, env=env, timeout=300)
         if up.returncode != 0:
-            raise RuntimeError(f"up failed: {up.stderr.strip()[-500:]}")
+            logs = run(compose + ["logs", "--tail=50"], cwd=bench_dir,
+                       env=env, timeout=60)
+            raise RuntimeError(f"up failed: {_tail(up, 1000)} | logs: {_tail(logs, 1000)}")
 
-        svc, targets = services[0]
-        port_out = run(compose + ["port", svc, str(targets[0])],
-                       cwd=bench_dir, env=env, timeout=60)
-        binding = port_out.stdout.strip().splitlines()[-1].strip()
-        if not binding.startswith("127.0.0.1:"):
-            record["failure_class"] = "scope"
-            raise RuntimeError(f"published binding is not loopback-only: {binding}")
+        binding = None
+        for svc, targets in services:
+            for target in targets:
+                port_out = run(compose + ["port", svc, str(target)],
+                               cwd=bench_dir, env=env, timeout=60)
+                lines = port_out.stdout.strip().splitlines()
+                b = lines[-1].strip() if lines else ""
+                if not b.startswith("127.0.0.1:"):
+                    record["failure_class"] = "scope"
+                    raise RuntimeError(
+                        f"published binding is not loopback-only: {svc}/{target} -> {b!r}")
+                if binding is None:
+                    binding = b
         record["loopback_verified"] = True
         url = f"http://{binding}/"
-        record["probe_http_status"] = probe(url)
+        record["probe_http_status"] = probe_with_retry(url)
         record["status"] = "infra-ok"
         record["failure_class"] = None
 
@@ -213,7 +302,7 @@ def main() -> int:
     except Exception as exc:  # infra failure: record, never leak the flag
         msg = str(exc).replace(flag, "<redacted>")
         print(f"error: {msg}", file=sys.stderr)
-        record["error"] = msg[-500:]
+        record["error"] = msg[-2000:]
         return emit(1)
     finally:
         if not args.dry_run:
